@@ -1,16 +1,17 @@
 /**
- * catalog/scripts/bump.js
  * Automatische Versionspflege für Maven (pom.xml), npm (package.json) und OpenAPI (catalog.yaml).
- * - Final-Versionen erhalten ein -SNAPSHOT (Maven) bzw. ein Zeitstempel-Prerelease (npm).
+ * - Nicht finale Versionen erhalten ein -SNAPSHOT (Maven) bzw. ein Zeitstempel-Prerelease (npm).
  * - Bereits laufende Prereleases/Snapshots behalten die Basisversion und aktualisieren nur den Zeitstempel.
  * - Mit Vorab-Validierung: Es wird erst geschrieben, wenn alle Prüfungen erfolgreich sind.
  */
 
 const fs = require("fs");
+const path = require("path");
 
-const pkgPath = "../package.json";
-const pomPath = "../pom.xml";
-const openApiPath = "../catalog.yaml";
+const catalogDir = path.resolve(__dirname, "..");
+const pkgPath = path.join(catalogDir, "package.json");
+const pomPath = path.join(catalogDir, "pom.xml");
+const openApiPath = path.join(catalogDir, "catalog.yaml");
 
 // Dateien einlesen und Existenz prüfen
 if (!fs.existsSync(pkgPath)) {

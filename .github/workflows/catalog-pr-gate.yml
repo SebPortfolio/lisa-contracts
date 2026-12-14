@@ -16,4 +16,4 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run Version Check Script for Merge
-        run: catalog/scripts/version-merge-check-catalog.js
+        run: node catalog/scripts/version-merge-check-catalog.js

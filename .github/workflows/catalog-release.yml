@@ -1,0 +1,122 @@
+name: Stable Release & Cleanup
+
+on:
+  workflow_dispatch: # Wird manuell für den fertigen PR-Branch gestartet
+
+jobs:
+  publish-stable:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Um in den PR-Branch zu committen
+      packages: write # Um Pakete zu veröffentlichen
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Run Stabilize Script for Release
+        run: node catalog/scripts/stabilize-release-catalog.js
+      - name: Commit stable versions to PR branch
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add catalog/package.json catalog/pom.xml catalog/catalog.yaml
+          if git diff --staged --quiet; then
+            echo "No version changes to commit."
+          else
+            git commit -m "chore(catalog): finalize stable release version [skip ci]"
+            git push
+          fi
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://npm.pkg.github.com"
+
+      - name: Read local target release version
+        id: version
+        run: |
+          VERSION=$(node -e "console.log(require('./catalog/package.json').version)")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # Java / Maven Artefakt veröffentlichen, nur wenn Version noch nicht existiert
+      - name: Publish Maven Catalog Package
+        working-directory: ./catalog
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Prüfen, ob Version bereits auf GitHub Packages existiert
+          EXISTING=$(gh api "/users/${{ github.repository_owner }}/packages/maven/lisa-catalog-api/versions" \
+            --jq ".[] | select(.name == \"${RELEASE_VERSION}\") | .name" 2>/dev/null || true)
+
+          if [ "$EXISTING" = "$RELEASE_VERSION" ]; then
+            echo "Maven-Version ${RELEASE_VERSION} existiert bereits – überspringe Deploy."
+          else
+            mvn clean deploy -B
+          fi
+
+      # Angular / npm Artefakt veröffentlichen, nur wenn Version noch nicht existiert
+      - name: Install dependencies & Build Angular Lib
+        run: |
+          npm ci
+          npm run build
+        working-directory: ./catalog
+
+      - name: Publish npm Package
+        working-directory: ./catalog/dist
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if npm view "@sebportfolio/lisa-catalog-api@${RELEASE_VERSION}" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "npm-Version ${RELEASE_VERSION} existiert bereits – überspringe Publish."
+          else
+            npm publish
+          fi
+
+      # Nur Dev-Prereleases der aktuellen Basisversion (<version>-dev...) löschen
+      - name: Cleanup old dev packages
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const releaseVersion = process.env.RELEASE_VERSION;
+            const devPrefix = `${releaseVersion}-dev`;
+            const scope = "sebportfolio";
+            const packageName = "lisa-catalog-api";
+            const fullPackageName = `${scope}%2F${packageName}`;
+
+            const response = await github.rest.packages.getAllPackageVersionsForPackageOwner({
+              package_type: "npm",
+              package_name: fullPackageName,
+              owner: context.repo.owner,
+            });
+
+            const devVersions = response.data.filter((v) => {
+              const ver = v.metadata?.npm?.version;
+              return typeof ver === "string" && ver.startsWith(devPrefix) && ver !== releaseVersion;
+            });
+
+            console.log(`Gefundene ${devPrefix}*-Versionen zum Löschen: ${devVersions.length}`);
+
+            for (const ver of devVersions) {
+              const verName = ver.metadata.npm.version;
+              console.log(`Lösche Version ID ${ver.id} (${verName})...`);
+              await github.rest.packages.deletePackageVersionForPackageOwner({
+                package_type: "npm",
+                package_name: fullPackageName,
+                owner: context.repo.owner,
+                package_version_id: ver.id,
+              });
+            }
+
+            console.log("Cleanup für Basisversion ${releaseVersion} abgeschlossen.");
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

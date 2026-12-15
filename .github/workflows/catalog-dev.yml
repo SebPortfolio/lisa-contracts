@@ -1,0 +1,103 @@
+name: Bump & Dev Publish
+
+on:
+  workflow_dispatch: # Aktiviert den "Run workflow"-Button
+  push:
+    branches-ignore:
+      - main
+
+jobs:
+  bump-and-publish-dev:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Zum Schreiben/Pushen des Version-Bumps auf den Branch
+      packages: write # Zum Veröffentlichen von Maven- und npm-Paketen
+
+    outputs:
+      should_publish: ${{ steps.check_changes.outputs.publish }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+          fetch-depth: 0 # Nötig für zuverlässigen git diff über Commits hinweg
+
+      - name: Check relevant YAML changes in catalog
+        id: check_changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BEFORE="${{ github.event.before }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            CHANGED_FILES=$(git diff-tree --no-commit-id --name-only -r "${{ github.sha }}")
+          else
+            CHANGED_FILES=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+          fi
+
+          if echo "$CHANGED_FILES" | grep -qE '^catalog/.*\.ya?ml$'; then
+            echo "YAML changes in catalog detected."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No YAML changes in catalog detected. Skipping bump, build, and publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Automatischer Version-Bump (nur bei YAML-Änderung in catalog/ oder manuellem Start)
+      - name: Run Version Bump Script
+        if: steps.check_changes.outputs.publish == 'true'
+        run: node catalog/scripts/bump-version-catalog.js
+
+      - name: Commit version bump to PR branch
+        if: steps.check_changes.outputs.publish == 'true'
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add catalog/package.json catalog/pom.xml catalog/catalog.yaml
+          if git diff --staged --quiet; then
+            echo "No version changes to commit."
+          else
+            git commit -m "chore(catalog): auto-bump version for PR [skip ci]"
+            git push
+          fi
+
+      - name: Set up Java
+        if: steps.check_changes.outputs.publish == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Node.js
+        if: steps.check_changes.outputs.publish == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://npm.pkg.github.com"
+
+      - name: Run Tests & Build Angular Lib
+        if: steps.check_changes.outputs.publish == 'true'
+        run: |
+          mvn clean test -pl catalog -B
+          npm ci --prefix catalog
+          npm run build --prefix catalog
+
+      # Java / Maven Artefakt veröffentlichen
+      - name: Publish Maven Catalog Package
+        if: steps.check_changes.outputs.publish == 'true'
+        run: mvn clean deploy -B
+        working-directory: ./catalog
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Angular / npm Artefakt veröffentlichen
+      - name: Publish npm Package
+        if: steps.check_changes.outputs.publish == 'true'
+        run: |
+          npm publish || echo "::warning::Paket-Version existiert bereits auf dem Server, überspringe Fehler."
+        working-directory: ./catalog/dist # Hier liegt das fertige Paket von ng-packagr
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
